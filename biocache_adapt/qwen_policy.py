@@ -14,6 +14,7 @@ class Policy:
         self.reset()
 
     def reset(self):
+        self.linear_state = None
         self.store = None
         self.pending = {gran: None for gran in self.config.granularities}
         self.selection_trace = {}
@@ -38,6 +39,13 @@ class Policy:
         return cache_from(compressed)
 
     def ingest(self, engine, features, positions, grid):
+        if hasattr(engine.system_cache, 'linear_state'):
+            # Independently encoded retrieval blocks cannot compose recurrent states.
+            # Advance one fixed-size chronological state with prefix-only dense context.
+            context = clone_cache(engine.system_cache)
+            if self.linear_state is not None:
+                context.linear_state = self.linear_state
+            self.linear_state = engine.forward(features, context, positions).past_key_values.linear_state
         for gran in self.config.granularities:
             old = self.pending[gran]
             data = features if old is None else torch.cat((old[0], features), 1)
@@ -61,8 +69,11 @@ class Policy:
             remainder = self.pending[gran]
             if remainder is not None:
                 caches.append(self._encode_block(engine, *remainder, gran, archive=False))
-        return concat_cache(caches)
+        result = concat_cache(caches)
+        if self.linear_state is not None:
+            result.linear_state = self.linear_state
+        return result
 
     def state(self):
-        return {'cpu_archive': None if self.store is None else self.store.kv_stores,
+        return {'linear_state': self.linear_state, 'cpu_archive': None if self.store is None else self.store.kv_stores,
                 'uncommitted_scale_tails': self.pending, 'retrieval_trace': self.selection_trace}

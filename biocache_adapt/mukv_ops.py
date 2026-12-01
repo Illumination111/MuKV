@@ -1,4 +1,4 @@
-"""Unchanged MuKV operators extracted from model/mukv_multigrain_kvcache.py.
+"""MuKV archive and selection operators extracted from model/mukv_multigrain_kvcache.py.
 
 Kept separate to avoid importing the LLaVA/FlashAttention backbone for Qwen.
 Original repository license applies.
@@ -167,25 +167,15 @@ class TokenSelector:
         # 矩阵乘法得到余弦相似度
         sim_matrix = torch.mm(candidate_k_norm, candidate_k_norm.t())  # (candidate_k, candidate_k)
 
-        # 去除冗余tokens
-        keep_mask = torch.ones(candidate_k, dtype=torch.bool, device=sim_matrix.device)
-
+        # topk orders candidates by descending importance. Each surviving row
+        # suppresses only later candidates, including ties, as in the greedy loop.
+        # Transfer the comparison matrix once; scalar CUDA reads stall for every pair.
+        redundant = (sim_matrix > similarity_threshold).cpu().numpy()
+        keep = np.ones(candidate_k, dtype=bool)
         for i in range(candidate_k):
-            if not keep_mask[i]:
-                continue
-            for j in range(i + 1, candidate_k):
-                if sim_matrix[i, j] > similarity_threshold:
-                    # 保留importance更高的
-                    idx_i = candidate_indices[i]
-                    idx_j = candidate_indices[j]
-                    if importance_scores[idx_i] < importance_scores[idx_j]:
-                        keep_mask[i] = False
-                        break
-                    else:
-                        keep_mask[j] = False
-
-        # 最终保留的indices
-        kept_indices = candidate_indices[keep_mask]
+            if keep[i]:
+                keep[i + 1:] &= ~redundant[i, i + 1:]
+        kept_indices = candidate_indices[torch.from_numpy(keep).to(candidate_indices.device)]
 
         # 确保数量不超过target_k
         if len(kept_indices) > target_k:
