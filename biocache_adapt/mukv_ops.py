@@ -9,6 +9,84 @@ from typing import List, Dict, Optional, Tuple
 import logging
 logger = logging.getLogger(__name__)
 
+
+def grid_subblocks(grid, positions, merge_size):
+    """Return source-order index tensors for the nonempty quadrants of each time unit."""
+    if grid is None or tuple(grid.shape) != (1, 3):
+        raise ValueError('grid-aligned MuKV requires one native video_grid_thw row')
+    t, raw_h, raw_w = grid[0].tolist()
+    if min(t, raw_h, raw_w, merge_size) < 1 or raw_h % merge_size or raw_w % merge_size:
+        raise ValueError('invalid native video grid for the spatial merge size')
+    h, w = raw_h // merge_size, raw_w // merge_size
+    if tuple(positions.shape) != (3, 1, t * h * w):
+        raise ValueError('native video positions do not match the merged grid')
+    axes = positions[:, 0].cpu().reshape(3, t, h * w)
+    units = []
+    for unit in range(t):
+        rows, cols = axes[1:, unit]
+        rows, cols = rows - rows.min(), cols - cols.min()
+        if axes[0, unit].max() != axes[0, unit].min():
+            raise ValueError('native temporal coordinates disagree within a merged time unit')
+        if (rows.max() != h - 1 or cols.max() != w - 1
+                or torch.unique(rows * w + cols).numel() != h * w):
+            raise ValueError('native spatial coordinates must cover the merged grid exactly once per time unit')
+        # Split each axis in two; the first half owns the extra cell on odd axes.
+        quadrant = 2 * (rows >= (h + 1) // 2).long() + (cols >= (w + 1) // 2)
+        units.append([idx for q in range(4) if (idx := (quadrant == q).nonzero().flatten()).numel()])
+    return units, h * w
+
+
+def normalize_importance(scores):
+    scores = scores.float()
+    shifted = scores - scores.min()
+    return shifted / (shifted.max() + 1e-8)
+
+
+def fft_importance(keys):
+    """MuKV's high-pass FFT on the ordered token axis of a block, using last-layer K."""
+    signal = keys.float().mean(dim=(0, 1)).T.contiguous()
+    length = signal.shape[-1]
+    if length <= 1:
+        return signal.new_zeros(length)
+    # Subtract a constant first so constant signals are exactly zero even for
+    # odd lengths. Keep the original complex phase in the upper bins.
+    spectrum = torch.fft.rfft(signal - signal[..., :1], dim=-1)
+    spectrum[..., :max(1, spectrum.shape[-1] // 2)] = 0
+    high_pass = torch.fft.irfft(spectrum, n=length, dim=-1)
+    return normalize_importance(high_pass.abs().mean(dim=0))
+
+
+def rank_grid_blocks(stores, query, topks, rerank, weights, context_top_n):
+    """Return candidate counts and selected indices without moving any archived KV."""
+    query = query.detach().to(device='cpu', dtype=torch.float32)
+    scale_data = []
+    for store, topk in zip(stores, topks):
+        vectors = store['repr_vectors']
+        if not vectors or not topk:
+            scale_data.append(None)
+            continue
+        vectors = torch.stack(vectors).float()
+        scores = torch.cosine_similarity(vectors, query.unsqueeze(0), dim=-1)
+        count = min(len(scores), topk * (2 if rerank else 1))
+        indices = scores.argsort(descending=True, stable=True)[:count]
+        scale_data.append((indices, scores[indices], vectors[indices]))
+    coarse = scale_data[-1]
+    context = coarse[2][:context_top_n].mean(dim=0) if rerank and coarse is not None else None
+    results = []
+    for scale, (data, topk) in enumerate(zip(scale_data, topks)):
+        if data is None:
+            results.append((0, []))
+            continue
+        indices, scores, vectors = data
+        if context is not None and scale < 2:
+            weight = weights[scale]
+            consistency = torch.cosine_similarity(vectors, context.unsqueeze(0), dim=-1)
+            scores = (1 - weight) * scores + weight * consistency
+            indices = indices[scores.argsort(descending=True, stable=True)]
+        results.append((len(indices), indices[:topk].tolist()))
+    return results
+
+
 class MuKVMultiGrainKVCache:
     """MuKV 的多粒度 KV-Cache 存储器。"""
 

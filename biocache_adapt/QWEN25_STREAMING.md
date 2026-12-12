@@ -33,7 +33,7 @@ report = adapter.close_stream()
 adapter.dispose()
 ```
 
-Prepare ordered `frames.jsonl` (`timestamp`, `frame_path`) and `queries.jsonl` (`query_time`, `question`; optional `query_id`, `options`, `multiple`). Frame paths are relative to the manifest. Timestamps are actual video PTS in seconds; the benchmark driver performs common 1-fps sampling. Adapters consume external frames and never seek source videos.
+Prepare ordered `frames.jsonl` (`timestamp`, `frame_path`) and `queries.jsonl` (`query_time`, `question`; optional `query_id`, `options`, `multiple`, `prompt`, `question_span`). Frame paths are relative to the manifest. Timestamps are actual video PTS in seconds; the benchmark driver performs common 1-fps sampling. Adapters consume external frames and never seek source videos. An explicit `prompt` is used verbatim as the user message body; the adapter still applies its native chat wrapper. Without it, one matching existing option label (e.g. `A.` or `(A)` followed by whitespace) is removed before formatting.
 
 ```bash
 python -m biocache_adapt.qwen_stream \
@@ -65,8 +65,18 @@ Defaults track native growth; they are **not equal-total-byte budgets**. Retriev
 
 ## Method integration
 
-Reuses the unchanged upstream multi-granularity CPU store and dedup selector, factored into `mukv_ops.py` to avoid importing LLaVA/FlashAttention. Blocks contain 49/196/784 native visual tokens; last-layer decoder attention selects 0.70/0.50/0.30 of tokens (at least one, potentially fewer after dedup). Each block starts from an isolated prefix copy. Compressed keys supply representatives; the last-layer question K supplies the cosine query, retrieving 12/3/1 blocks. Incomplete scale tails are retained and encoded privately for queries. CPU history grows. Native Qwen token/temporal layout and source MRoPE replace the original LLaVA layout.
+By default (`grid_aligned=False`), the adapter retains the existing flat 49/196/784-token blocks, last-layer attention with deduplication, 0.70/0.50/0.30 retention, 12/3/1 cosine retrieval and private incomplete scale tails.
+
+### Grid-aligned StreamingBench experiment
+
+Pass `grid_aligned=True`, `keep_ratios=(.1,.1,.8)`, and `granularity_topks=(20,32,12)` via `StreamConfig` or `biocache_adapt.streamingbench.load(config=...)`. The two tuples are ordered spatial/frame/clip; `granularities` is unused in grid mode. No other overrides are required for the grid policy.
+
+- Use native merged Qwen coordinates: nonempty quadrants of a 2×2 partition, a complete Qwen temporal unit (two sampled frames), and a non-overlapping clip of four adjacent units. Odd axes put the extra row or column in the first half, without padding. A 504×280 input yields a 10×18 merged grid and 45/180/720-token blocks. Per-block retention uses `max(1, floor(n * ratio))`, giving 4/18/576 before optional deduplication.
+- `grid_fft=True`, `grid_attention_weights=(.5,.7,.8)`, `grid_dedup=False`. Independently prefix-encoded blocks use separately normalized last-layer decoder attention and upper-half 1D FFT reconstruction magnitude of the last-layer keys, averaged over heads. The FFT uses the ordered block token axis (including row/time boundaries), not a 2D spatial transform or a per-cell temporal FFT. The Qwen port uses native MRoPE keys and eager attention for block scoring; Qwen decoding still uses the configured attention implementation.
+- `grid_rerank=True`, `grid_rerank_weights=(.3,.3)` (spatial/frame), `grid_rerank_top_n=5`. Retrieve up to 2× final Top-K by cosine; average the top coarse representatives and rerank spatial/frame candidates by cosine consistency with that context. As upstream, consistency is semantic, with no hard time-overlap gate. Each representative is the mean retained last-layer key; the retrieval query uses the last key of the question encoded on the system prefix alone. A supplied `question_span` is a half-open character range in `prompt`; invalid or mismatched spans fall back to `question`. Selected source positions are assembled in chronological order with their original rotations; copies selected across scales are kept.
+- A partial clip is encoded privately at query time (if clip Top-K is positive), outside the complete-clip Top-K. If the last sampled frame is unpaired, its repeat is for the native vision encoder only; just one visual unit is added to the temporary answer cache. Neither kind of partial block is written to the archive.
+- `report()['retrieval']` gives actual candidate/read block counts, selected block IDs and tokens by scale, partial clip and singleton tokens, unique/duplicate source positions, actual visual positions presented to the decoder, selected archive KV bytes and retrieval time (question encoding, ranking, archive fetch/assembly and partial clip, excluding singleton preparation/prefill). `retrieval_tokens` does not cap this method; archive history grows unless the strict budget check stops the run. At the typical grid the full-block limits above yield at most 7,568 archived positions, before any partial clip or singleton.
 
 ## Validation limits
 
-This is a port of upstream mechanisms to a common Qwen backbone. Temporal and positional changes are explicit above; numerical identity and quality parity with original backbones have not been established. Report the backbone and port revision with results. Real-7B GPU validation, official benchmark-driver/scoring execution and equal-byte calibration are subsequent experiment stages.
+This is a port of upstream mechanisms to a common Qwen backbone. Numerical identity and quality parity with original backbones have not been established. Report the backbone and port revision with results. CPU tests can use the local 3B tokenizer/processor via `MUKV_TEST_PROCESSOR`; they do not load checkpoint weights. Full-model GPU validation, official benchmark scoring and equal-byte calibration are subsequent experiment stages.

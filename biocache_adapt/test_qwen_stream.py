@@ -4,17 +4,18 @@ Exercises the native vision encoder and decoder, GQA/MRoPE, compression,
 retrieval/quantization, repeated query isolation, and streaming tail handling.
 No 7B weights or benchmark data are required.
 """
-import copy
 import json
+import os
 import unittest
-from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from PIL import Image
 from transformers import AutoProcessor, Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
+from .mukv_ops import fft_importance, grid_subblocks, rank_grid_blocks
 from .qwen_stream import QwenStreamAdapter, StreamConfig, limit_cpu, pairs, parse_answer, storage_report, retrieval_cache
 
-MODEL = '/publicdata/model/Qwen2.5-VL-7B-Instruct'
+MODEL = os.environ.get('MUKV_TEST_PROCESSOR', '/publicdata/model/Qwen2.5-VL-7B-Instruct')
 
 
 def tensors(value):
@@ -29,6 +30,57 @@ def tensors(value):
     elif isinstance(value, (list, tuple)):
         for child in value:
             yield from tensors(child)
+
+
+class GridOperatorTests(unittest.TestCase):
+    @staticmethod
+    def native_grid(t, h, w):
+        axes = torch.meshgrid(torch.arange(t), torch.arange(h), torch.arange(w), indexing='ij')
+        return torch.tensor([[t, h * 2, w * 2]]), torch.stack(axes).reshape(3, 1, -1) + 10
+
+    def test_native_quadrants_are_coordinate_based_and_exact(self):
+        for t, h, w, counts in ((1, 10, 18, [45] * 4), (4, 5, 7, [12, 9, 8, 6]),
+                                (1, 1, 5, [3, 2]), (1, 1, 1, [1])):
+            with self.subTest(grid=(t, h, w)):
+                grid, positions = self.native_grid(t, h, w)
+                order = torch.arange(h * w).flip(0).repeat(t) + torch.arange(t).repeat_interleave(h * w) * h * w
+                positions = positions[..., order]
+                units, size = grid_subblocks(grid, positions, 2)
+                self.assertEqual((len(units), size), (t, h * w))
+                for i, blocks in enumerate(units):
+                    self.assertEqual([len(x) for x in blocks], counts)
+                    self.assertEqual(torch.cat(blocks).sort().values.tolist(), list(range(size)))
+                    for block in blocks:
+                        spatial = positions[1:, 0, block + i * size] - 10
+                        self.assertEqual(torch.unique(spatial[0] >= (h+1)//2).numel(), 1)
+                        self.assertEqual(torch.unique(spatial[1] >= (w+1)//2).numel(), 1)
+                if size > 1:
+                    positions[:, :, 0] = positions[:, :, 1]
+                    with self.assertRaisesRegex(ValueError, 'spatial coordinates'):
+                        grid_subblocks(grid, positions, 2)
+
+    def test_fft_matches_high_pass_reference_and_handles_constant_and_short_blocks(self):
+        for n in (1, 2, 45, 180, 720):
+            self.assertTrue(torch.equal(fft_importance(torch.full((1, 3, n, 4), 0.13)), torch.zeros(n)))
+        generator = torch.Generator().manual_seed(11)
+        keys = torch.randn(1, 3, 45, 4, generator=generator)
+        spectrum = torch.fft.rfft(keys.mean(dim=(0, 1)).T, dim=-1)
+        magnitudes = spectrum.abs()
+        magnitudes[:, :magnitudes.shape[-1] // 2] = 0
+        scores = torch.fft.irfft(magnitudes * torch.exp(1j * spectrum.angle()), n=45).abs().mean(0)
+        expected = (scores - scores.min()) / (scores.max() - scores.min() + 1e-8)
+        torch.testing.assert_close(fft_importance(keys), expected)
+
+    def test_rerank_promotes_contextual_candidate_and_handles_empty_coarse(self):
+        small = {'repr_vectors': [torch.tensor(v) for v in ([1., 0.], [.8, .6], [-1., 0.])]}
+        coarse = {'repr_vectors': [torch.tensor([0., 1.])]}
+        q = torch.tensor([1., 0.])
+        self.assertEqual(rank_grid_blocks([small, small, coarse], q, (1, 1, 1), True, (.3, .3), 5),
+                         [(2, [1]), (2, [1]), (1, [0])])
+        self.assertEqual(rank_grid_blocks([small, small, coarse], q, (1, 1, 1), False, (.3, .3), 5),
+                         [(1, [0]), (1, [0]), (1, [0])])
+        self.assertEqual(rank_grid_blocks([small, small, coarse], q, (1, 0, 0), True, (.3, .3), 5),
+                         [(2, [0]), (0, []), (0, [])])
 
 
 class NativeQwenTests(unittest.TestCase):
@@ -163,6 +215,102 @@ class NativeQwenTests(unittest.TestCase):
         self.assertEqual(int(positions[1].min()), a.video_origin)
         self.assertEqual(int(positions[1].max()), a.video_origin + 3)
         self.assertEqual(grid.tolist(), [[1, 8, 8]])
+
+    def test_native_streamingbench_grid_keeps_4_18_576_per_full_block(self):
+        a = self.adapter
+        a.close_stream()
+        a.config.grid_aligned = True
+        a.config.keep_ratios = (.1, .1, .8)
+        a.config.granularity_topks = (20, 32, 12)
+        a.config.max_pixels = 153664
+        a.open_stream('benchmark-grid')
+        image = Image.new('RGB', (504, 280))
+        a.push_frames([(float(i), image) for i in range(8)])
+        archive = a.policy.store.kv_stores
+        for scale, count, size, kept in (('spatial', 16, 45, 4), ('frame', 4, 180, 18), ('clip', 1, 720, 576)):
+            stats = archive[scale]['compression_stats']
+            self.assertEqual(len(stats), count)
+            self.assertTrue(all((s['original_tokens'], s['kept_tokens']) == (size, kept) for s in stats))
+        a.answer('What do you see?')
+        count = a.report()['retrieval']['visual_tokens']
+        self.assertEqual(count, 16 * 4 + 4 * 18 + 576)
+
+    def test_grid_archive_retention_tail_accounting_and_chronological_kv(self):
+        a = self.adapter
+        a.close_stream()
+        a.config.grid_aligned = True
+        a.config.keep_ratios = (.1, .1, .8)
+        a.config.granularity_topks = (20, 32, 12)
+        a.open_stream('grid-aligned')
+        # Merged 3×5 grid; includes every edge on both odd axes.
+        image = Image.new('RGB', (140, 84))
+        for i in range(7):
+            a.push_frames([(float(i), image)])
+        archive = a.policy.store.kv_stores
+        self.assertEqual([len(b['keys']) for b in archive.values()], [12, 3, 0])
+        before = [t.clone() for t in tensors(a.persistent_state())]
+        a.answer('What color is it?')
+        tail_report = a.report()['retrieval']
+        self.assertEqual(tail_report['pending_clip_units'], 3)
+        self.assertEqual(tail_report['pending_clip_tokens'], 36)
+        self.assertEqual(tail_report['singleton_tokens'], 15)
+        self.assertEqual(tail_report['archive_tokens'], 15)
+        self.assertEqual(tail_report['visual_tokens'], 66)
+        a.answer('What happens next?')
+        after = list(tensors(a.persistent_state()))
+        self.assertEqual(len(before), len(after))
+        for old, new in zip(before, after):
+            torch.testing.assert_close(old, new, rtol=0, atol=0)
+
+        a.push_frames([(7., image)])
+        self.assertEqual([len(b['keys']) for b in archive.values()], [16, 4, 1])
+        self.assertEqual(len(a.policy.clip_units), 0)
+        self.assertEqual([s['original_tokens'] for s in archive['spatial']['compression_stats']][:4], [6, 4, 3, 2])
+        self.assertEqual([s['kept_tokens'] for s in archive['frame']['compression_stats']], [1] * 4)
+        self.assertEqual(archive['clip']['compression_stats'][0]['original_tokens'], 60)
+        self.assertEqual(archive['clip']['compression_stats'][0]['kept_tokens'], 48)
+        ids = torch.cat([ids for b in archive.values() for ids in b['token_indices']])
+        self.assertGreaterEqual(int(ids.min()), 0)
+        self.assertLess(int(ids.max()), 60)
+        with torch.inference_mode():
+            cache = a.policy.query_cache(a, a.embedding(torch.tensor([[50, 51]])))
+        order = ids.argsort(stable=True)
+        prefix = a.system_cache.get_seq_length()
+        for layer, (k, v) in enumerate(pairs(cache)):
+            for kind, data in enumerate((k, v)):
+                # Ties are across scales only, and stable sorting preserves
+                # scale order for the copies of each source position.
+                archived = torch.cat([kv[layer][kind] for b in archive.values() for kv in b['keys']], 2)
+                expected = archived.index_select(2, order)
+                torch.testing.assert_close(data[:, :, prefix:], expected, rtol=0, atol=0)
+        report = a.report()['retrieval']
+        self.assertEqual(report['visual_tokens'], 68)
+        self.assertEqual(report['duplicate_visual_tokens'], 68 - ids.unique().numel())
+        self.assertEqual([x['selected_tokens'] for x in report['scales'].values()], [16, 4, 48])
+        self.assertEqual(report['archive_kv_bytes'],
+                         sum(t.numel() * t.element_size() for b in archive.values() for t in tensors(b['keys'])))
+        self.assertEqual(report['archive_kv_cpu_to_device_bytes'], 0)
+
+    def test_prompt_priority_and_safe_fallback_option_normalization(self):
+        a = self.adapter
+        question = 'What appears?'
+        prompt = f'Instructions\n{question}\nA. A compass.\nB. A map.\n\nThe best option is:'
+        start = prompt.index(question)
+        supplied = {'question': question, 'prompt': prompt, 'question_span': [start, start + len(question)],
+                    'options': ['A. A compass.', 'B. A map.']}
+        a.close_stream()
+        a.config.grid_aligned = True
+        a.open_stream('prompt')
+        with patch.object(a.processor, 'tokenizer', wraps=a.processor.tokenizer) as tokenizer:
+            a.answer(supplied)
+            self.assertEqual([call.args[0] for call in tokenizer.call_args_list],
+                             [a._question_prompt(prompt), question])
+            tokenizer.reset_mock()
+            a.answer({**supplied, 'question_span': [0, start]})
+            self.assertEqual(tokenizer.call_args_list[-1].args[0], question)
+            tokenizer.reset_mock()
+            a.answer('What appears?', options=['A. A compass.', '(B) B. B. King', '3.14'])
+            self.assertIn('A. A compass.\nB. B. B. King\nC. 3.14\n', tokenizer.call_args_list[0].args[0])
 
     def test_strict_parser_and_storage_aliases(self):
         self.assertTrue(parse_answer('A,C', ['a', 'b', 'c'], True)['valid'])

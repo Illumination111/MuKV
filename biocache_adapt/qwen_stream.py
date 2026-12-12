@@ -47,6 +47,13 @@ class StreamConfig:
     granularity_topks: tuple = (12, 3, 1)
     scatter_ratio: float = .2
     retrieval_ratio: float = .5
+    grid_aligned: bool = False
+    grid_fft: bool = True
+    grid_attention_weights: tuple = (.5, .7, .8)
+    grid_dedup: bool = False
+    grid_rerank: bool = True
+    grid_rerank_weights: tuple = (.3, .3)  # spatial, frame
+    grid_rerank_top_n: int = 5
 
     def __post_init__(self):
         for name in ('max_pixels', 'max_new_tokens', 'cpu_threads', 'cache_tokens',
@@ -59,14 +66,29 @@ class StreamConfig:
             raise ValueError('invalid retrieval/scatter ratio')
         if self.total_budget_bytes is not None and self.total_budget_bytes <= 0:
             raise ValueError('total_budget_bytes must be positive')
-        if any(g <= 0 for g in self.granularities) or any(not 0 < r <= 1 for r in self.keep_ratios):
-            raise ValueError('MuKV granularities and keep ratios must be positive')
+        for name in ('grid_aligned', 'grid_fft', 'grid_dedup', 'grid_rerank'):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f'{name} must be a boolean')
+        if not self.grid_aligned and any(g <= 0 for g in self.granularities):
+            raise ValueError('MuKV granularities must be positive')
+        if any(not 0 < r <= 1 for r in self.keep_ratios):
+            raise ValueError('MuKV keep ratios must be in (0, 1]')
         if any(k < 0 for k in self.granularity_topks):
             raise ValueError('MuKV retrieval counts must be nonnegative')
         if self.recent_tokens < 0 or self.short_pairs < 0:
             raise ValueError('recent_tokens and short_pairs must be nonnegative')
-        if not (len(self.granularities) == len(self.keep_ratios) == len(self.granularity_topks)):
+        scales = 3 if self.grid_aligned else len(self.granularities)
+        if not (scales == len(self.keep_ratios) == len(self.granularity_topks)):
             raise ValueError('MuKV scale configuration lengths differ')
+        if self.grid_aligned:
+            if any(type(k) is not int for k in self.granularity_topks):
+                raise ValueError('MuKV grid retrieval counts must be integers')
+            for name, count in (('grid_attention_weights', 3), ('grid_rerank_weights', 2)):
+                weights = getattr(self, name)
+                if len(weights) != count or any(not 0 <= w <= 1 for w in weights):
+                    raise ValueError(f'{name} requires {count} weights in [0, 1]')
+            if type(self.grid_rerank_top_n) is not int or self.grid_rerank_top_n < 1:
+                raise ValueError('grid_rerank_top_n must be a positive integer')
 
 
 def limit_cpu(n=2):
@@ -194,6 +216,23 @@ def parse_answer(text, options=None, multiple=False):
     return {'text': text, 'valid': valid, 'indices': indices if valid else []}
 
 
+def option_text(option, label):
+    """Strip one matching display label, leaving names, decimals and other labels alone."""
+    return re.sub(rf'^\s*(?:\({label}\)|\[{label}\]|{label}[.)\:：])(?:\s+|$)', '',
+                  str(option), count=1)
+
+
+def retrieval_question(prompt, question, span):
+    """Use a valid prompt-relative character span, falling back to the plain question."""
+    if isinstance(span, (list, tuple)) and len(span) == 2 and all(type(i) is int for i in span):
+        begin, end = span
+        if 0 <= begin < end <= len(prompt):
+            part = prompt[begin:end].strip()
+            if part and (not question or part == question.strip()):
+                return part
+    return question or prompt
+
+
 class QwenStreamAdapter:
     """Question-independent prefill, explicit MRoPE and rollback-only queries."""
     def __init__(self, model, processor, config=None, policy=None):
@@ -225,6 +264,8 @@ class QwenStreamAdapter:
         limit_cpu(config.cpu_threads)
         kind = json.loads((Path(config.model_path) / 'config.json').read_text())['model_type']
         if kind != 'qwen2_5_vl':
+            if config.grid_aligned:
+                raise ValueError('grid-aligned MuKV requires the native Qwen2.5-VL backbone')
             from .vlm_backbones import load_backbone
             return load_backbone(cls, config, kind)
         dtype = torch.float32 if config.device == 'cpu' else torch.bfloat16
@@ -322,13 +363,25 @@ class QwenStreamAdapter:
         self._capture = capture
         self._queries.clear()
         previous = self.model.config.text_config._attn_implementation
+        last_attention = []
+        handle = None
         if attentions:
             self.model.config.text_config._attn_implementation = 'eager'
         try:
-            return self.text_model(inputs_embeds=embeddings, past_key_values=cache,
-                                   position_ids=positions, use_cache=True, output_attentions=attentions,
-                                   return_dict=True)
+            if attentions == 'last':
+                # The grid path needs only the last layer's weights. Do not retain
+                # all the quadratic attention matrices in the model output.
+                handle = self.text_model.layers[-1].self_attn.register_forward_hook(
+                    lambda module, args, output: last_attention.append(output[1]))
+            output = self.text_model(inputs_embeds=embeddings, past_key_values=cache,
+                                     position_ids=positions, use_cache=True, output_attentions=attentions is True,
+                                     return_dict=True)
+            if handle is not None:
+                output.attentions = tuple(last_attention)
+            return output
         finally:
+            if handle is not None:
+                handle.remove()
             self._capture = False
             self.model.config.text_config._attn_implementation = previous
 
@@ -433,7 +486,11 @@ class QwenStreamAdapter:
         positions, _ = self.model.model.get_rope_index(ids, video_grid_thw=grid)
         positions = positions[:, :, 1:-1] - 1 + self.video_origin
         tokens_per_second = getattr(self.model.config.vision_config, 'tokens_per_second', 2)
-        positions[0] = self.video_origin + round(frames[0][0] * tokens_per_second)
+        source_time = self.video_origin + round(frames[0][0] * tokens_per_second)
+        if self.config.grid_aligned:
+            positions[0] = positions[0] - positions[0, 0, 0] + source_time
+        else:
+            positions[0] = source_time
         self.timings['vision'] += time.perf_counter() - start
         prepared = storage_report([pixels, features, positions, grid])
         self._workspace_peaks['prepared_vision_tensors'] = max(
@@ -452,34 +509,50 @@ class QwenStreamAdapter:
     def answer(self, query, query_time=None, options=None, multiple=False):
         if self.stream_id is None:
             raise RuntimeError('open_stream first')
+        supplied_prompt = question_span = None
         if not isinstance(query, str):
             getter = query.get if isinstance(query, dict) else lambda name, default=None: getattr(query, name, default)
             query_time = getter('query_time', query_time)
             options = getter('options', options)
             multiple = getter('multiple', multiple)
+            supplied_prompt = getter('prompt')
+            question_span = getter('question_span')
             query = getter('question')
         if query_time is None:
             query_time = self.last_timestamp if self.last_timestamp is not None else 0.
         if self.last_timestamp is not None and self.last_timestamp > query_time:
             raise ValueError('history contains frames beyond query time')
-        if not isinstance(query, str) or not query.strip():
+        if supplied_prompt is not None and (not isinstance(supplied_prompt, str) or not supplied_prompt.strip()):
+            raise ValueError('prompt must be nonempty text')
+        if (query is not None and not isinstance(query, str)) or (not supplied_prompt and not (query and query.strip())):
             raise ValueError('question must be nonempty text')
         if self.dialogue_events and self.dialogue_events[-1]['timestamp'] > query_time:
             raise ValueError('dialogue contains future events')
-        prompt = query
-        if options:
-            prompt += '\n' + '\n'.join(f'{chr(65+i)}. {option}' for i, option in enumerate(options))
+        prompt = supplied_prompt if supplied_prompt is not None else query
+        if options and supplied_prompt is None:
+            prompt += '\n' + '\n'.join(f'{chr(65+i)}. {option_text(option, chr(65+i))}'
+                                      for i, option in enumerate(options))
             prompt += '\nReturn ' + ('all correct option letters, comma-separated.' if multiple else 'only the correct option letter.')
         ids = self.processor.tokenizer(self._question_prompt(prompt),
                                        return_tensors='pt', add_special_tokens=False)['input_ids'].to(self.device)
         embeddings = self.embedding(ids)
         start = time.perf_counter()
-        cache = self.policy.query_cache(self, embeddings)
-        self._active_query_cache = cache
         position = self.next_position
+        tail = None
+        if self.config.grid_aligned:
+            if self.pending:
+                tail = self._prepare_pair([self.pending[0], self.pending[0]])
+                position = max(position, int(tail[1].max()) + 1)
+            body = retrieval_question(prompt, query.strip() if query else '', question_span)
+            retrieval_ids = self.processor.tokenizer(body, return_tensors='pt',
+                                                     add_special_tokens=False)['input_ids'].to(self.device)
+            cache = self.policy.query_cache(self, embeddings, self.embedding(retrieval_ids), position)
+        else:
+            cache = self.policy.query_cache(self, embeddings)
+        self._active_query_cache = cache
         if self.pending:
             # Temporary repeat of the last *visible* frame, never committed to history.
-            features, pos, _ = self._prepare_pair([self.pending[0], self.pending[0]])
+            features, pos, _ = tail if tail is not None else self._prepare_pair([self.pending[0], self.pending[0]])
             if hasattr(cache, 'stream_selector'):
                 context = concat_cache([self.policy.tail_context(self), cache.stream_extra_tail])
                 tail_output = self.forward(features, context, pos)
@@ -488,6 +561,13 @@ class QwenStreamAdapter:
             else:
                 cache = self.forward(features, cache, pos).past_key_values
             position = max(position, int(pos.max()) + 1)
+        if self.config.grid_aligned:
+            retrieval = self.policy.retrieval_report
+            retrieval['singleton_tokens'] = 0 if tail is None else tail[0].shape[1]
+            retrieval['unique_visual_tokens'] += retrieval['singleton_tokens']
+            retrieval['visual_tokens'] = cache.get_seq_length() - retrieval['prefix_tokens']
+            retrieval['duplicate_visual_tokens'] = retrieval['visual_tokens'] - retrieval['unique_visual_tokens']
+            retrieval['question_input_tokens'] = ids.shape[-1]
         positions = torch.arange(position, position + ids.shape[-1], device=self.device).view(1, 1, -1).expand(3, 1, -1)
         if hasattr(getattr(cache, "stream_extra_tail", None), "linear_state"):
             cache.linear_state = cache.stream_extra_tail.linear_state
@@ -553,7 +633,7 @@ class QwenStreamAdapter:
             process['lifetime_peak_rss'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
         except (ImportError, PermissionError):
             pass
-        return {'method': self.policy.name, 'backbone': self.config.model_path,
+        report = {'method': self.policy.name, 'backbone': self.config.model_path,
                 'persistent': storage_report(self.persistent_state()),
                 'static_extra': storage_report(self.static_extra_state()),
                 'temporary': storage_report(self.temporary_state()),
@@ -567,6 +647,9 @@ class QwenStreamAdapter:
                 'budget_mode': 'tracked-growth' if self.config.total_budget_bytes is None else 'strict-total-bytes',
                 'metadata_accounting': 'recursive sys.getsizeof estimate; tensor/array backing storage deduplicated',
                 'config': asdict(self.config)}
+        if self.config.grid_aligned:
+            report['retrieval'] = copy.deepcopy(self.policy.retrieval_report)
+        return report
 
     def close_stream(self):
         report = self.report()
